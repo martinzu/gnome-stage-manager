@@ -18,6 +18,9 @@ const THUMB_W = 170;   // reference width: sets the fan-out ratio and fallback a
 const THUMB_H = 110;
 const ICON_SIZE = 22;
 const MAX_GROUPS = 8;
+const TALL_STAGE_DISPLAY_HEIGHT = 1080; // Logical pixels, before the top panel.
+const STAGE_COLUMN_MAX_WIDTH = 0.24; // fraction of the monitor width
+const STAGE_COLUMN_WIDTH_PER_HEIGHT = 0.44;
 const BELL_SIGMA = 0.9;   // tight: only 1-2 neighbors affected
 const MAX_STACK = 3;
 const STACK_H = 14;   // horizontal fan-out at THUMB_W; scaled proportionally
@@ -25,8 +28,13 @@ const STACK_V = 4;    // vertical offset at THUMB_W; scaled proportionally
 // Safety floor only; must stay below the narrowest fit the settings allow (~57px)
 // or it fights _thumbSize()'s own fit.
 const MIN_THUMB_W = 48;
-// Must match .stage-card's padding in stylesheet.css (8px 14px), or cards overflow.
-const CARD_PAD_X = 14;
+const MIN_VERTICAL_THUMB_SCALE = 0.68;
+const VERTICAL_THUMB_HEIGHT_RATIO = 0.72;
+// Must match the padding of .stage-card-vertical and .stage-card in stylesheet.css.
+const VERTICAL_CARD_PAD_X = 9;
+const VERTICAL_CARD_PAD_Y = 6;
+const STACK_TOP_PADDING = 24;
+const STACK_BOTTOM_PADDING = 48;
 const CARD_PAD_Y = 8;
 const CARD_MARGIN = 8;    // breathing room between the card and the panel edges
 const SCROLL_STEP = 55;   // wheel travel per notch
@@ -35,6 +43,7 @@ const PERSP_HEADROOM = 0.18;   // extra width to budget for a rotated card's pro
 const THUMB_ASPECT_MIN = 0.7;
 const THUMB_ASPECT_MAX = 2.4;
 const CARD_REST_OPACITY = 190;    // resting card opacity
+const VERTICAL_CARD_REST_OPACITY = 248;
 const CARD_HOVER_OPACITY = 255;   // fully opaque at the centre of the bell curve
 // Fallback stills are full-resolution textures, so only a handful are kept.
 const MAX_SNAPSHOTS = 8;
@@ -264,13 +273,14 @@ class StageSidebar {
         this._edge = null;
         this._box = null;
         this._scroll = null;
-        this._preview = null;
         this._timers = [];               // every live timeout id (drained in disable)
-        this._hoverTimer = null;
         this._refreshTimer = null;
         this._hideTimer = null;
         this._swapTimer = null;
         this._edgeTimer = null;          // pointer-dwell before an edge reveal
+        this._overlapTimer = null;
+        this._thumbnailBand = [0, 0];
+        this._stageThumbnailFit = 1;
         this._visible = false;
         this._hovered = false;
         this._hoveredIdx = -1;
@@ -285,6 +295,8 @@ class StageSidebar {
         this._groups = [];          // [{ id, ws, windows: Set }]
         this._activeIds = new Map();   // Meta.Workspace → active group id
         this._nextGid = 0;
+        this._newStageWindows = new WeakSet();
+        this._switchingStage = false;
 
         // Windows whose next minimize/unminimize was caused by us during a swap
         // (consumed by the handlers, so it's never mistaken for the user's own action).
@@ -332,18 +344,39 @@ class StageSidebar {
     // ── Settings getters ──
     // User "pixel" settings are logical units (like CSS px) — scaled to stage
     // (physical) coordinates here.
-    get _PANEL_W() { return this._settings.get_int('sidebar-width') * this._scaleFactor; }
+    get _PANEL_W() {
+        const configured = this._settings.get_int('sidebar-width') * this._scaleFactor;
+        if (!this._FIT_STAGE_COLUMN) return configured;
+        const { width, height } = _getMon();
+        const responsive = Math.min(width * STAGE_COLUMN_MAX_WIDTH, height * STAGE_COLUMN_WIDTH_PER_HEIGHT);
+        return Math.round(Math.max(configured, responsive));
+    }
     get _SLIDE_MS() { return this._settings.get_int('animation-duration'); }
     get _HIDE_DELAY_MS() { return this._settings.get_int('auto-hide-delay'); }
     get _EDGE_W() { return this._settings.get_int('edge-trigger-width') * this._scaleFactor; }
     /** Pointer dwell before an edge reveal. A duration, so it is NOT scaled. */
     get _EDGE_DELAY_MS() { return this._settings.get_int('edge-trigger-delay'); }
-    get _BASE_SCALE() { return this._settings.get_int('card-base-scale') / 100.0; }
+    get _BASE_SCALE() {
+        const configured = this._settings.get_int('card-base-scale') / 100.0;
+        return this._FIT_STAGE_COLUMN ? Math.max(0.94, configured) : configured;
+    }
     get _PERSP_ANGLE() { return this._settings.get_int('perspective-angle'); }
     get _POS() { return this._settings.get_string('stack-panel-position'); }
     /** Left/right stack the cards in a column; bottom lays them in a row.
      *  Everything position-dependent branches on this, not on _POS. */
     get _VERTICAL() { return this._POS !== 'bottom'; }
+    get _STACK_X_ALIGN() {
+        return this._POS === 'right' ? Clutter.ActorAlign.END : Clutter.ActorAlign.START;
+    }
+    get _FIT_STAGE_COLUMN() {
+        return this._VERTICAL && this._settings.get_string('sidebar-mode') === 'groups';
+    }
+    get _RECENT_STAGE_LIMIT() {
+        const logicalHeight = _getMon().height / this._scaleFactor;
+        return logicalHeight >= TALL_STAGE_DISPLAY_HEIGHT ? 6 : 5;
+    }
+    get _REST_OPACITY() { return this._VERTICAL ? VERTICAL_CARD_REST_OPACITY : CARD_REST_OPACITY; }
+    get _REST_ANGLE() { return this._VERTICAL ? 0 : this._PERSP_ANGLE * this._ROT_SIGN; }
     /** Perspective tilt direction — mirrored on the right so cards still
      *  face into the screen instead of away from it. */
     get _ROT_SIGN() { return this._POS === 'right' ? -1 : 1; }
@@ -370,19 +403,6 @@ class StageSidebar {
             ? [this._POS === 'right' ? mon.x + mon.width - t : mon.x, mon.y + topH, t, mon.height - topH]
             : [mon.x, mon.y + mon.height - t, mon.width, t];
     }
-    /** Preview floats on the panel's inward-facing side, tracking the card. */
-    _previewPos(mon, topH, previewW, previewH, gap, cardX, cardY) {
-        if (!this._VERTICAL) {
-            const x = Math.max(mon.x + gap,
-                Math.min(cardX, mon.x + mon.width - previewW - gap));
-            return [x, mon.y + mon.height - this._PANEL_W - previewH - gap];
-        }
-        const x = this._POS === 'right'
-            ? mon.x + mon.width - this._PANEL_W - previewW - gap
-            : mon.x + this._PANEL_W + gap;
-        return [x, Math.max(mon.y + topH + gap,
-            Math.min(cardY, mon.y + mon.height - previewH - 20 * this._scaleFactor))];
-    }
 
     enable() {
         this._recomputeScale();
@@ -392,11 +412,7 @@ class StageSidebar {
         this._wire();
         this._initGroups();
         this._addKeybinding();
-        if (!this._settings.get_boolean('sidebar-auto-hide'))
-            this._show();
-        else if (this._shouldForceShow())
-            this._show();
-        this._syncEdge();
+        this._syncDesktopVisibility();
     }
 
     disable() {
@@ -404,9 +420,9 @@ class StageSidebar {
         // can't fire against half-destroyed state.
         this._killRefreshTimer();
         this._killHideTimer();
-        this._killHoverTimer();
         this._killSwapTimer();
         this._killEdgeTimer();
+        this._overlapTimer = null;
         // Anything the named fields above did not cover.
         this._timers.splice(0).forEach(id => GLib.source_remove(id));
         // Keybinding before signals so the wm doesn't keep a stale handler.
@@ -417,7 +433,6 @@ class StageSidebar {
         this._disconnectCardSigs();
         this._cancelAppDrag();
         // Then preview + card content (cards live inside _box).
-        this._destroyPreview();
         this._safeDestroyContent();
         this._cards = [];
         this._groups = [];
@@ -469,18 +484,17 @@ class StageSidebar {
         this._edge.set_position(edgeX, edgeY);
         Main.layoutManager.addChrome(this._edge, { trackFullscreen: false });
         this._sig(this._edge, 'enter-event', () => {
-            if (this._fullscreen()) return;
+            if (this._desktopBlocked()) return;
             const delay = this._EDGE_DELAY_MS;
             if (delay <= 0) {
-                this._show();
+                this._revealFromEdge();
                 return;
             }
             this._killEdgeTimer();
             this._edgeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, delay, () => {
                 this._untrackTimer(this._edgeTimer); this._edgeTimer = null;
-                // Re-checked: the dwell is long enough for a window to have
-                // gone fullscreen since the pointer arrived.
-                if (!this._fullscreen()) this._show();
+                // The desktop can disappear during the edge dwell.
+                if (!this._desktopBlocked()) this._revealFromEdge();
                 return GLib.SOURCE_REMOVE;
             });
             this._timers.push(this._edgeTimer);
@@ -519,10 +533,10 @@ class StageSidebar {
         // smallest region that fixes scrolling without swallowing clicks elsewhere.
         this._box = new St.BoxLayout({
             reactive: true,
-            x_align: vertical ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START,
+            x_align: this._STACK_X_ALIGN,
             y_align: vertical ? Clutter.ActorAlign.START : Clutter.ActorAlign.CENTER,
             style: vertical
-                ? `padding: ${Math.round(24 * sf)}px 0px; spacing: ${Math.round(10 * sf)}px;`
+                ? `padding: ${Math.round(STACK_TOP_PADDING * sf)}px 0px ${Math.round(STACK_BOTTOM_PADDING * sf)}px; spacing: ${Math.round(10 * sf)}px;`
                 : `padding: 0px ${Math.round(24 * sf)}px; spacing: ${Math.round(10 * sf)}px;`,
         });
         this._setOrientation(this._box, vertical);
@@ -548,11 +562,8 @@ class StageSidebar {
 
             this._hovered = false;
             this._hoveredIdx = -1;
-            this._killHoverTimer();
             this._resetAllCardScales();
-            this._destroyPreview();
-            if (this._settings.get_boolean('sidebar-auto-hide') && !this._shouldForceShow())
-                this._scheduleHide();
+            if (this._shouldAutoHide()) this._scheduleHide();
             return Clutter.EVENT_PROPAGATE;
         });
     }
@@ -562,7 +573,76 @@ class StageSidebar {
     _wantStruts() {
         return this._settings.get_boolean('sidebar-reserve-space') &&
                !this._settings.get_boolean('sidebar-auto-hide') &&
-               this._visible && !this._fullscreen();
+               this._visible && !this._desktopBlocked();
+    }
+
+    _windowCoversThumbnails() {
+        const [offset, height] = this._thumbnailBand;
+        if (!height) return false;
+        const mon = _getMon();
+        const top = Main.panel?.height ?? 0;
+        const [x, panelY] = this._panelVisiblePos(mon, top);
+        const [width] = this._panelSize(mon, top);
+        const y = panelY + offset;
+        return this._activeWs()?.list_windows().some(win => {
+            if (win.get_window_type() !== Meta.WindowType.NORMAL ||
+                win.minimized || !win.showing_on_its_workspace()) return false;
+            const rect = win.get_frame_rect();
+            return rect.x < x + width && rect.x + rect.width > x &&
+                   rect.y < y + height && rect.y + rect.height > y;
+        }) ?? false;
+    }
+
+    _shouldAutoHide() {
+        return this._settings.get_boolean('sidebar-auto-hide') ||
+            (!this._settings.get_boolean('sidebar-reserve-space') && this._windowCoversThumbnails());
+    }
+
+    _pointerOverSidebar() {
+        const [x, y] = global.get_pointer();
+        const mon = _getMon();
+        const top = Main.panel?.height ?? 0;
+        const [left, upper] = this._panelVisiblePos(mon, top);
+        const [width, height] = this._panelSize(mon, top);
+        return x >= left && x < left + width && y >= upper && y < upper + height;
+    }
+
+    _revealFromEdge() {
+        this._show();
+        if (this._shouldAutoHide()) this._scheduleHide();
+    }
+
+    _queueOverlapCheck() {
+        if (this._overlapTimer !== null) return;
+        this._overlapTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            this._untrackTimer(this._overlapTimer);
+            this._overlapTimer = null;
+            if (!this._desktopBlocked() && !this._settings.get_boolean('sidebar-auto-hide')) {
+                if (this._shouldAutoHide()) {
+                    if (this._visible && this._hideTimer === null) this._scheduleHide();
+                } else {
+                    this._killHideTimer();
+                    if (!this._visible) this._show();
+                }
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timers.push(this._overlapTimer);
+    }
+
+    _watchWindowOverlap(win) {
+        if (!win || win.get_window_type() !== Meta.WindowType.NORMAL) return;
+        for (const signal of ['position-changed', 'workspace-changed'])
+            this._sig(win, signal, () => this._queueOverlapCheck());
+        this._sig(win, 'size-changed', () => {
+            this._queueOverlapCheck();
+            if (this._VERTICAL) this._scheduleRefresh();
+        });
+        this._sig(win, 'unmanaged', () => {
+            win.disconnectObject(this);
+            this._sigSources.delete(win);
+            this._queueOverlapCheck();
+        });
     }
 
     /** Re-register the panel's chrome with the struts setting it needs. addChrome()
@@ -697,11 +777,10 @@ class StageSidebar {
             box.vertical = vertical;
     }
 
-    /** Show the edge trigger only while actually needed (off screen, not
-     *  fullscreen) — otherwise it steals input along the screen edge. */
+    /** Only expose the edge trigger while the desktop can reveal the sidebar. */
     _syncEdge() {
         if (!this._edge) return;
-        const wanted = !this._visible && !this._fullscreen();
+        const wanted = !this._visible && !this._desktopBlocked();
         if (wanted) this._edge.show();
         else this._edge.hide();
     }
@@ -723,10 +802,10 @@ class StageSidebar {
         // scrolling axis so a left↔bottom switch doesn't keep the old ones.
         const sf = this._scaleFactor;
         this._setOrientation(this._box, vertical);
-        this._box.x_align = vertical ? Clutter.ActorAlign.CENTER : Clutter.ActorAlign.START;
+        this._box.x_align = this._STACK_X_ALIGN;
         this._box.y_align = vertical ? Clutter.ActorAlign.START : Clutter.ActorAlign.CENTER;
         this._box.set_style(vertical
-            ? `padding: ${Math.round(24 * sf)}px 0px; spacing: ${Math.round(10 * sf)}px;`
+            ? `padding: ${Math.round(STACK_TOP_PADDING * sf)}px 0px ${Math.round(STACK_BOTTOM_PADDING * sf)}px; spacing: ${Math.round(10 * sf)}px;`
             : `padding: 0px ${Math.round(24 * sf)}px; spacing: ${Math.round(10 * sf)}px;`);
         this._scroll.hscrollbar_policy = vertical ? St.PolicyType.NEVER : St.PolicyType.EXTERNAL;
         this._scroll.vscrollbar_policy = vertical ? St.PolicyType.EXTERNAL : St.PolicyType.NEVER;
@@ -738,10 +817,11 @@ class StageSidebar {
         this._panel.set_position(...(this._visible
             ? this._panelVisiblePos(mon, topH)
             : this._panelHiddenPos(mon, topH)));
-        this._scroll.set_size(panelW, panelH);
+        this._layoutStackViewport(panelW, panelH);
         this._syncEdge();
 
         if (this._visible) this._refresh();
+        this._queueOverlapCheck();
     }
 
     _recomputeScale() {
@@ -778,15 +858,29 @@ class StageSidebar {
             if (win) this._onWindowSizeChange(win, change);
         });
 
-        this._sig(global.display, 'notify::focus-window', () => this._scheduleRefresh());
-        this._sig(global.workspace_manager, 'active-workspace-changed', () => this._initGroups());
+        for (const actor of global.get_window_actors())
+            this._watchWindowOverlap(actor.meta_window);
+        this._sig(global.display, 'window-created', (_display, win) => this._watchWindowOverlap(win));
+        for (const signal of ['map', 'destroy', 'minimize', 'unminimize', 'size-change'])
+            this._sig(global.window_manager, signal, () => this._queueOverlapCheck());
+        this._sig(global.display, 'notify::focus-window', () => this._onStageFocus());
+        this._sig(global.workspace_manager, 'active-workspace-changed', () => {
+            this._initGroups();
+            this._scheduleRefresh();
+            this._queueOverlapCheck();
+        });
         this._sig(global.workspace_manager, 'workspace-added', () => this._scheduleRefresh());
         this._sig(global.workspace_manager, 'workspace-removed', () => {
             // A dead workspace's stages would otherwise keep their windows alive forever.
             this._pruneDeadWorkspaces();
             this._scheduleRefresh();
         });
-        this._sig(global.display, 'in-fullscreen-changed', () => this._onFullscreen());
+        this._sig(global.display, 'in-fullscreen-changed', () => this._syncDesktopVisibility());
+        this._sig(Main.overview, 'showing', () => this._syncDesktopVisibility());
+        this._sig(Main.overview, 'hidden', () => {
+            this._onStageFocus();
+            this._syncDesktopVisibility();
+        });
         this._sig(Main.layoutManager, 'monitors-changed', () => this._rebuildLayout());
 
         const themeCtx = St.ThemeContext.get_for_stage(global.stage);
@@ -800,10 +894,13 @@ class StageSidebar {
             if (this._visible) this._refresh();
         });
 
-        this._sig(this._settings, 'changed::sidebar-reserve-space', () => this._applyChrome());
+        this._sig(this._settings, 'changed::sidebar-reserve-space', () => {
+            this._applyChrome();
+            this._queueOverlapCheck();
+        });
         this._sig(this._settings, 'changed::sidebar-mode', () => {
             this._initGroups();
-            if (this._visible) this._refresh();
+            this._rebuildLayout();
         });
         this._sig(this._settings, 'changed::app-merge-map', () => {
             this._loadAppMergeMap();
@@ -818,7 +915,7 @@ class StageSidebar {
                 if (!this._hovered && !this._shouldForceShow()) this._scheduleHide();
                 else if (this._shouldForceShow()) this._show();
             } else {
-                this._show();
+                this._queueOverlapCheck();
             }
             this._applyChrome();
         });
@@ -941,8 +1038,14 @@ class StageSidebar {
     _getInactiveGroups() {
         const ws = this._activeWs();
         const activeId = this._activeIds.get(ws);
-        return this._groups.filter(g =>
+        const groups = this._groups.filter(g =>
             g.ws === ws && g.id !== activeId && this._groupWindows(g).length > 0);
+        if (this._FIT_STAGE_COLUMN) {
+            const activationTime = group => this._groupWindows(group)[0]?.get_user_time() ?? 0;
+            groups.sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0) ||
+                activationTime(b) - activationTime(a) || b.id - a.id);
+        }
+        return groups;
     }
 
     /** Windows of `group` still on its workspace, most recent first — a window
@@ -1045,12 +1148,13 @@ class StageSidebar {
             const ws = this._workspaceOf(win);
             this._evictIfMoved(win);
             const group = this._findGroupForWindow(win);
-            if (!group) {
-                // Held by no stage — park it as its own stage on the workspace it lives on.
-                if (ws) this._groups.push({ id: this._nextGid++, ws, windows: new Set([win]) });
-            } else if (this._isActiveGroup(group)) {
-                group.windows.delete(win);
-                this._groups.push({ id: this._nextGid++, ws: group.ws, windows: new Set([win]) });
+            if (ws && (!group || this._isActiveGroup(group))) {
+                // A manually minimized window becomes its own recent stage.
+                group?.windows.delete(win);
+                this._groups.push({
+                    id: this._nextGid++, ws, windows: new Set([win]),
+                    lastUsed: GLib.get_monotonic_time(),
+                });
                 this._cleanupEmptyGroups();
             }
         }
@@ -1069,6 +1173,10 @@ class StageSidebar {
             if (!ws) return;
             this._evictIfMoved(win);
             const group = this._findGroupForWindow(win);
+            if (this._FIT_STAGE_COLUMN && ws === this._activeWs() && group && !this._isActiveGroup(group)) {
+                this._swapToGroup(group, win);
+                return;
+            }
             if (group && !this._isActiveGroup(group)) group.windows.delete(win);
             this._ensureActiveGroup(ws).windows.add(win);
             this._cleanupEmptyGroups();
@@ -1083,10 +1191,61 @@ class StageSidebar {
             // A window opening on another workspace belongs to THAT workspace's
             // stages, not the one currently on screen.
             const ws = win.get_workspace();
-            if (ws) this._ensureActiveGroup(ws).windows.add(win);
+            if (ws && (!this._FIT_STAGE_COLUMN || !this._findGroupForWindow(win))) {
+                this._ensureActiveGroup(ws).windows.add(win);
+                if (this._FIT_STAGE_COLUMN && ws === this._activeWs()) {
+                    // Background launches join the current stage until focused.
+                    this._newStageWindows.add(win);
+                    if (global.display.get_focus_window() === win) this._onStageFocus();
+                }
+            }
         }
         this._scheduleRefresh();
         this._syncForceShow();
+    }
+
+    _stageAppId(win) {
+        const app = Shell.WindowTracker.get_default().get_window_app(win);
+        return app && !app.is_window_backed() ? app.get_id() : win.get_wm_class();
+    }
+
+    _onStageFocus() {
+        if (Main.overview.visible) return;
+        const win = global.display.get_focus_window();
+        if (!this._FIT_STAGE_COLUMN || this._switchingStage || !_isNormal(win)) {
+            this._scheduleRefresh();
+            return;
+        }
+        let group = this._findGroupForWindow(win);
+        const ws = this._activeWs();
+        if (!group || group.ws !== ws) {
+            this._scheduleRefresh();
+            return;
+        }
+
+        if (this._newStageWindows.delete(win) && this._isActiveGroup(group)) {
+            const app = this._stageAppId(win);
+            const otherWindows = this._groupWindows(group).filter(window => window !== win);
+            if (app && otherWindows.length && !otherWindows.some(window => this._stageAppId(window) === app)) {
+                // A newly focused app takes over the stage. A new window from an
+                // app already present in the foreground stays with that app.
+                let target = this._getInactiveGroups().find(stage =>
+                    this._groupWindows(stage).some(window => this._stageAppId(window) === app));
+                if (!target) {
+                    target = { id: this._nextGid++, ws, windows: new Set() };
+                    this._groups.push(target);
+                }
+                group.windows.delete(win);
+                target.windows.add(win);
+                group = target;
+            }
+        }
+
+        if (!this._isActiveGroup(group)) this._swapToGroup(group, win);
+        else {
+            group.lastUsed = GLib.get_monotonic_time();
+            this._scheduleRefresh();
+        }
     }
 
     /** Opt-in (issue #10): maximizing gives a window a stage of its own and
@@ -1157,39 +1316,37 @@ class StageSidebar {
         this._syncForceShow();
     }
 
-    _swapToGroup(targetGroup) {
+    _swapToGroup(targetGroup, preferredWindow = null) {
         const ws = this._activeWs();
         if (!targetGroup || targetGroup.ws !== ws) return;
         if (targetGroup.id === this._activeIds.get(ws)) return;
 
-        this._destroyPreview();
 
         const activeGroup = this._getActiveGroup(ws);
-        if (activeGroup) {
-            for (const win of this._groupWindows(activeGroup)) {
-                if (!win.minimized) {
-                    // Freeze how it looks now: once minimized its actor stops
-                    // producing frames and a live clone would go blank.
-                    this._captureSnapshot(win);
-                    this._expectMinimize.add(win);
-                    win.minimize();
-                }
+        if (activeGroup) activeGroup.lastUsed = GLib.get_monotonic_time();
+        targetGroup.lastUsed = GLib.get_monotonic_time();
+        this._activeIds.set(ws, targetGroup.id);
+        this._switchingStage = true;
+        try {
+            for (const win of activeGroup ? this._groupWindows(activeGroup) : []) {
+                if (win.minimized) continue;
+                // Keep the last frame in case the application stops painting.
+                this._captureSnapshot(win);
+                this._expectMinimize.add(win);
+                win.minimize();
             }
-        }
 
-        const targetWins = this._groupWindows(targetGroup);
-        for (const win of targetWins) {
-            if (win.minimized) {
+            const targetWins = this._groupWindows(targetGroup);
+            for (const win of targetWins) {
+                if (!win.minimized) continue;
                 this._expectUnminimize.add(win);
                 win.unminimize();
             }
+            const focused = targetWins.includes(preferredWindow) ? preferredWindow : targetWins[0];
+            focused?.activate(global.get_current_time());
+        } finally {
+            this._switchingStage = false;
         }
-
-        if (targetWins.length > 0) {
-            targetWins[0].activate(global.get_current_time());
-        }
-
-        this._activeIds.set(ws, targetGroup.id);
 
         // Safety net only: a compositor that refuses a minimize would otherwise
         // leave a stale expectation behind that swallows the user's next one.
@@ -1217,32 +1374,34 @@ class StageSidebar {
             this._scheduleHide();
     }
 
-    // ── Fullscreen ──
+    // ── Overview and fullscreen ──
 
     _fullscreen() {
         return global.display.get_monitor_in_fullscreen(_getMon().index);
     }
 
-    _onFullscreen() {
-        if (this._fullscreen()) {
-            this._destroyPreview();
-            if (this._visible) {
-                this._visible = false;
-                if (this._panel) {
-                    this._panel.remove_all_transitions();
-                    const m = _getMon();
-                    this._panel.set_position(
-                        ...this._panelHiddenPos(m, Main.panel ? Main.panel.height : 0));
-                }
-            }
+    _desktopBlocked() {
+        return Main.overview.visible || this._fullscreen();
+    }
+
+    _syncDesktopVisibility() {
+        if (!this._panel) return;
+        if (this._desktopBlocked()) {
+            this._killEdgeTimer();
+            this._killHideTimer();
+            this._visible = false;
+            this._hovered = false;
+            this._signature = null;
+            this._panel.remove_all_transitions();
+            this._panel.hide();
+            this._panel.set_position(...this._panelHiddenPos(_getMon(), Main.panel?.height ?? 0));
             this._syncEdge();
             this._applyChrome();
         } else {
+            this._panel.show();
             this._syncEdge();
-            // An always-visible sidebar has to come back on its own; it used to
-            // stay hidden until the user happened to brush the screen edge.
-            if (!this._settings.get_boolean('sidebar-auto-hide') || this._shouldForceShow())
-                this._show();
+            if (this._shouldForceShow() || !this._shouldAutoHide()) this._show();
+            this._queueOverlapCheck();
         }
     }
 
@@ -1276,7 +1435,7 @@ class StageSidebar {
     // one meant a pointer returning mid-slide-out was dropped with nothing to retry.
     _show() {
         if (this._visible || !this._panel) return;
-        if (this._fullscreen()) return;
+        if (this._desktopBlocked()) return;
 
         this._visible = true;
         this._killHideTimer();
@@ -1298,7 +1457,8 @@ class StageSidebar {
         if (!this._visible || !this._panel) return;
 
         this._visible = false;
-        this._destroyPreview();
+        this._killHideTimer();
+        this._hovered = false;
         this._syncEdge();
         // Give the space back before moving, so windows reflow once rather than
         // tracking the panel across the screen.
@@ -1317,12 +1477,13 @@ class StageSidebar {
     }
 
     _scheduleHide() {
-        // Never hide when force-show is active (empty desktop override).
-        if (this._shouldForceShow()) return;
+        if (!this._visible || !this._shouldAutoHide() || this._shouldForceShow()) return;
         this._killHideTimer();
         this._hideTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._HIDE_DELAY_MS, () => {
+            const hide = this._shouldAutoHide() && !this._shouldForceShow();
+            if (hide && this._pointerOverSidebar()) return GLib.SOURCE_CONTINUE;
             this._untrackTimer(this._hideTimer); this._hideTimer = null;
-            if (!this._hovered && !this._shouldForceShow()) this._hide();
+            if (hide) this._hide();
             return GLib.SOURCE_REMOVE;
         });
         this._timers.push(this._hideTimer);
@@ -1334,7 +1495,9 @@ class StageSidebar {
         if (this._refreshTimer) { GLib.source_remove(this._refreshTimer); this._untrackTimer(this._refreshTimer); this._refreshTimer = null; }
         this._refreshTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
             this._untrackTimer(this._refreshTimer); this._refreshTimer = null;
-            if (this._visible && !this._hovered) this._refresh();
+            if (!this._hovered && (this._visible ||
+                (!this._desktopBlocked() && !this._settings.get_boolean('sidebar-auto-hide'))))
+                this._refresh();
             return GLib.SOURCE_REMOVE;
         });
         this._timers.push(this._refreshTimer);
@@ -1342,27 +1505,56 @@ class StageSidebar {
 
     // ── Render ──────────────────────────────────────────────────────────
 
+    _layoutStackViewport(width, height) {
+        // Center the visible column when it fits. If it overflows, start
+        // at the top and give the scroll view the full available height.
+        let offset = 0;
+        if (this._VERTICAL) {
+            // The box's preferred size can still reflect its previous children.
+            const cards = this._box.get_children().filter(card => card.visible);
+            const theme = this._box.get_theme_node();
+            const cardsHeight = cards.reduce((total, card) => total + card.get_preferred_height(width)[1], 0);
+            const spacing = Math.max(0, cards.length - 1) * theme.get_length('spacing');
+            const top = theme.get_padding(St.Side.TOP);
+            const bottom = theme.get_padding(St.Side.BOTTOM);
+            const free = height - cardsHeight - spacing - top - bottom;
+            // Center the cards inside the work area after reserving the margins.
+            offset = Math.max(0, Math.floor(free / 2));
+            this._thumbnailBand = cards.length
+                ? [offset + top, Math.max(0, Math.min(cardsHeight + spacing, height - offset - top - bottom))]
+                : [0, 0];
+        } else {
+            this._thumbnailBand = this._box.get_n_children() ? [0, height] : [0, 0];
+        }
+        this._scroll.set_position(0, offset);
+        this._scroll.set_size(width, height - offset);
+    }
+
     _refresh() {
         if (!this._box) return;
 
+        const mode = this._settings.get_string('sidebar-mode');
+        let groups = mode === 'groups' ? this._getInactiveGroups() : [];
+        this._stageThumbnailFit = 1;
+        if (this._FIT_STAGE_COLUMN) {
+            groups = groups.slice(0, this._RECENT_STAGE_LIMIT);
+            this._stageThumbnailFit = this._fitVerticalStages(groups);
+        }
+
         // Nothing to redraw? Then don't — every rebuild recreates a window clone
         // per thumbnail, and this runs on every focus change.
-        const signature = this._renderSignature();
+        const signature = this._renderSignature(mode, groups);
         if (signature === this._signature) return;
         this._signature = signature;
 
         // Cards about to be destroyed may be under the pointer with no leave-event
         // coming — tear down hover state here or `_hovered` sticks true forever.
-        this._killHoverTimer();
-        this._destroyPreview();
         this._hovered = false;
 
         this._disconnectCardSigs();
         this._cards = [];
         this._hoveredIdx = -1;
         this._safeDestroyContent();
-
-        const mode = this._settings.get_string('sidebar-mode');
 
         if (mode === 'workspaces')
             this._refreshWorkspaces();
@@ -1371,15 +1563,16 @@ class StageSidebar {
         else if (mode === 'all-windows')
             this._refreshAllWindows();
         else
-            this._refreshGroups();
+            this._refreshGroups(groups);
 
-        this._animateCardsEntrance();
+        this._layoutStackViewport(...this._panel.get_size());
+        this._queueOverlapCheck();
+        if (this._visible) this._animateCardsEntrance();
     }
 
     /** Fingerprint of everything _refresh() would draw, so a refresh is skipped
      *  when the result would be pixel-identical. */
-    _renderSignature() {
-        const mode = this._settings.get_string('sidebar-mode');
+    _renderSignature(mode, groups) {
         const parts = [
             mode, this._scaleFactor, this._themeClass, this._PANEL_W, this._POS,
             this._BASE_SCALE, this._PERSP_ANGLE,
@@ -1387,13 +1580,10 @@ class StageSidebar {
             this._settings.get_boolean('show-group-count') ? 1 : 0,
         ];
 
-        // Window ids alone aren't enough — a card's shape follows its front
-        // window, so a resize must count too (bucketed to skip per-pixel rebuilds).
+        // A card follows the front window's shape and, in a column, its size.
         const ids = wins => {
-            const shape = wins.length > 0
-                ? Math.round((this._windowAspect(wins[0]) ?? 0) * 20)
-                : 0;
-            return `${wins.map(w => w.get_id()).join('.')}@${shape}`;
+            const size = this._stackThumbSize(wins).join('x');
+            return `${wins.map(w => w.get_id()).join('.')}@${size}`;
         };
 
         if (mode === 'workspaces') {
@@ -1409,33 +1599,48 @@ class StageSidebar {
             for (const g of groups)
                 parts.push(`${g.key}:${ids(g.windows)}`);
         } else if (mode === 'all-windows') {
-            // Every window is its own card here, so each one's shape matters —
-            // ids() only buckets the front window's aspect.
+            // Each window is the front window of its own card.
             const wsm = global.workspace_manager;
             const focused = global.display.get_focus_window();
-            const winSig = w =>
-                `${w.get_id()}@${Math.round((this._windowAspect(w) ?? 0) * 20)}`;
             parts.push(focused ? focused.get_id() : 0);
             for (let i = 0; i < wsm.get_n_workspaces(); i++) {
                 const ws = wsm.get_workspace_by_index(i);
                 if (!ws) continue;
                 const wins = ws.list_windows().filter(w => _isNormal(w) && w !== focused);
-                parts.push(`${i}:${wins.map(winSig).join('.')}`);
+                parts.push(`${i}:${wins.map(w => ids([w])).join('.')}`);
             }
         } else {
-            for (const g of this._getInactiveGroups())
+            for (const g of groups)
                 parts.push(`${g.id}:${ids(this._groupWindows(g))}`);
         }
         return parts.join('|');
     }
 
-    _refreshGroups() {
-        const all = this._getInactiveGroups();
-        for (const group of all.slice(0, MAX_GROUPS)) {
+    _refreshGroups(groups) {
+        const shown = this._FIT_STAGE_COLUMN ? groups : groups.slice(0, MAX_GROUPS);
+        for (const group of shown) {
             const card = this._makeGroupCard(group);
             if (card) { this._box.add_child(card); this._cards.push(card); }
         }
-        this._addOverflowLabel(all.length - MAX_GROUPS);
+        if (!this._FIT_STAGE_COLUMN) this._addOverflowLabel(groups.length - shown.length);
+    }
+
+    _fitVerticalStages(groups) {
+        if (!groups.length) return 1;
+
+        const sf = this._scaleFactor;
+        const theme = this._box.get_theme_node();
+        const gaps = groups.length - 1;
+        const gutters = theme.get_vertical_padding() + gaps * theme.get_length('spacing') +
+            groups.length * (2 * VERTICAL_CARD_PAD_Y * sf + 1);
+        const budget = Math.max(1, this._panel.height - gutters);
+        const naturalHeight = groups.reduce((height, group) => {
+            const windows = this._groupWindows(group);
+            const [width, thumbHeight] = this._stackThumbSize(windows, 1);
+            const [, step] = this._stackStep(width);
+            return height + thumbHeight + (Math.min(windows.length, MAX_STACK) - 1) * step;
+        }, 0);
+        return Math.min(1, budget / naturalHeight);
     }
 
     _refreshApps() {
@@ -1502,23 +1707,11 @@ class StageSidebar {
         card.add_child(thumb);
         card._thumb = thumb;
 
-        if (this._settings.get_boolean('show-app-icons')) {
-            const app = Shell.WindowTracker.get_default().get_window_app(win);
-            if (app) {
-                const iconBox = new St.BoxLayout({
-                    x_align: Clutter.ActorAlign.CENTER,
-                    style: 'margin-top: 5px;',
-                });
-                iconBox.add_child(app.create_icon_texture(ICON_SIZE));
-                card.add_child(iconBox);
-            }
-        }
+        this._addCardIcons(card, thumb, windows);
 
-        card.set_pivot_point(0.5, 0.5);
         const idx = this._cards.length;
-        this._wireCardEvents(card, thumb, windows, idx);
+        this._wireCardEvents(card, thumb, idx);
         this._cardSig(card, 'button-release-event', () => {
-            this._destroyPreview();
             this._activateWindow(win);
             return Clutter.EVENT_STOP;
         });
@@ -1572,7 +1765,7 @@ class StageSidebar {
 
     _animateCardsEntrance() {
         const base = this._BASE_SCALE;
-        const angle = this._PERSP_ANGLE * this._ROT_SIGN;
+        const angle = this._REST_ANGLE;
 
         for (let i = 0; i < this._cards.length; i++) {
             const card = this._cards[i];
@@ -1582,14 +1775,12 @@ class StageSidebar {
             card.translation_y = 24;
             card.set_scale(base * 0.82, base * 0.82);
 
-            // Perspective goes on the CARD, not the thumbnail — rotating only the
-            // child let content spill outside the card's pill background. A bottom
-            // strip tilts around X so the cards still lean into the screen.
+            // Side cards stay flat; the bottom strip still tilts around X.
             if (this._VERTICAL) card.rotation_angle_y = angle;
             else card.rotation_angle_x = angle;
 
             card.ease({
-                opacity: CARD_REST_OPACITY,
+                opacity: this._REST_OPACITY,
                 translation_y: 0,
                 scale_x: base,
                 scale_y: base,
@@ -1602,17 +1793,18 @@ class StageSidebar {
 
     // ── Card builders ───────────────────────────────────────────────────
 
-    /** Card wrapper with a frosted-glass pill background (see stylesheet.css).
+    /** Card wrapper around the window thumbnail (see stylesheet.css).
      *  The only reactive actor in the sidebar — the panel passes input through. */
     _wrapCard() {
         const card = new St.BoxLayout({
             reactive: true,
-            x_align: Clutter.ActorAlign.CENTER,
-            style_class: this._cls('stage-card'),
+            x_align: this._VERTICAL ? this._STACK_X_ALIGN : Clutter.ActorAlign.CENTER,
+            style_class: this._cardStyle(),
         });
-        // Always vertical: the icon row sits under the thumbnail whatever edge
-        // the panel is on — only the card *column* changes axis.
+        // The bottom strip's icon row and workspace labels sit below thumbnails.
         this._setOrientation(card, true);
+        // Keep the screen-facing edge anchored during entry and hover scaling.
+        card.set_pivot_point(this._VERTICAL ? (this._POS === 'right' ? 1 : 0) : 0.5, 0.5);
         return card;
     }
 
@@ -1621,6 +1813,49 @@ class StageSidebar {
         if (this._themeClass)
             return [...names, this._themeClass].join(' ');
         return names.join(' ');
+    }
+
+    _cardStyle(hovered = false) {
+        const classes = ['stage-card'];
+        if (this._VERTICAL) classes.push('stage-card-vertical');
+        if (hovered) classes.push('stage-card-hover');
+        return this._cls(...classes);
+    }
+
+    _addCardIcons(card, thumb, windows, apps = null) {
+        if (!this._settings.get_boolean('show-app-icons')) return;
+        if (!apps) {
+            const tracker = Shell.WindowTracker.get_default();
+            apps = windows.map(win => tracker.get_window_app(win));
+        }
+        const unique = new Map(apps.filter(Boolean).map(app => [app.get_id(), app]));
+        if (!unique.size) return;
+
+        const row = new St.BoxLayout({
+            reactive: false,
+            x_align: Clutter.ActorAlign.CENTER,
+            style: this._VERTICAL ? 'spacing: 3px;' : 'margin-top: 5px; spacing: 4px;',
+        });
+        let iconSize = ICON_SIZE;
+        let limit = unique.size;
+        if (this._VERTICAL) {
+            const sf = this._scaleFactor;
+            const frame = thumb._frontLayer ?? thumb;
+            const { width, height } = frame;
+            const inset = 4 * sf;
+            const spacing = 3 * sf;
+            iconSize = Math.max(1, Math.floor(Math.min(26, (width - 2 * inset) / sf,
+                (height - 2 * inset) / sf)));
+            limit = Math.max(1, Math.floor((width - 2 * inset + spacing) / (iconSize * sf + spacing)));
+            row.set_position((thumb._frontLayer?.x ?? 0) + inset,
+                (thumb._frontLayer?.y ?? 0) + height - inset - iconSize * sf);
+            thumb.add_child(row);
+        } else {
+            card.add_child(row);
+        }
+
+        for (const app of [...unique.values()].slice(0, limit))
+            row.add_child(app.create_icon_texture(iconSize));
     }
 
     _makeGroupCard(group) {
@@ -1632,31 +1867,12 @@ class StageSidebar {
         card.add_child(thumb);
         card._thumb = thumb;
 
-        if (this._settings.get_boolean('show-app-icons')) {
-            const tracker = Shell.WindowTracker.get_default();
-            const seenApps = new Set();
-            const iconBox = new St.BoxLayout({
-                x_align: Clutter.ActorAlign.CENTER,
-                style: 'margin-top: 5px; spacing: 4px;',
-            });
-            for (const win of windows) {
-                const app = tracker.get_window_app(win);
-                if (app && !seenApps.has(app.get_id())) {
-                    seenApps.add(app.get_id());
-                    iconBox.add_child(app.create_icon_texture(ICON_SIZE));
-                }
-            }
-            if (seenApps.size > 0) card.add_child(iconBox);
-        }
-
-        // Scale pivot at center of card
-        card.set_pivot_point(0.5, 0.5);
+        this._addCardIcons(card, thumb, windows);
 
         const idx = this._cards.length;
-        this._wireCardEvents(card, thumb, windows, idx);
+        this._wireCardEvents(card, thumb, idx);
 
         this._cardSig(card, 'button-release-event', () => {
-            this._destroyPreview();
             this._swapToGroup(group);
             return Clutter.EVENT_STOP;
         });
@@ -1674,24 +1890,10 @@ class StageSidebar {
         card.add_child(thumb);
         card._thumb = thumb;
 
-        if (this._settings.get_boolean('show-app-icons') && group.apps.length > 0) {
-            const seenApps = new Set();
-            const iconBox = new St.BoxLayout({
-                x_align: Clutter.ActorAlign.CENTER,
-                style: 'margin-top: 5px; spacing: 4px;',
-            });
-            for (const a of group.apps) {
-                if (!seenApps.has(a.get_id())) {
-                    seenApps.add(a.get_id());
-                    iconBox.add_child(a.create_icon_texture(ICON_SIZE));
-                }
-            }
-            card.add_child(iconBox);
-        }
+        this._addCardIcons(card, thumb, windows, group.apps);
 
-        card.set_pivot_point(0.5, 0.5);
         const idx = this._cards.length;
-        this._wireCardEvents(card, thumb, windows, idx);
+        this._wireCardEvents(card, thumb, idx);
 
         this._cardSig(card, 'button-press-event', (_a, event) => {
             if (event.get_button() === 3 && group.apps.length > 1) {
@@ -1702,7 +1904,6 @@ class StageSidebar {
             return Clutter.EVENT_PROPAGATE;
         });
         this._cardSig(card, 'button-release-event', () => {
-            this._destroyPreview();
             if (this._endAppDragCandidate()) return Clutter.EVENT_STOP;
             this._activateApp(group);
             return Clutter.EVENT_STOP;
@@ -1720,22 +1921,47 @@ class StageSidebar {
         this._scheduleRefresh();
     }
 
-    /** Aspect-correct clone of win's whole compositor actor (shadow included,
-     *  never cropped), scaled to fit maxW×maxH and capped at maxScale. */
-    _makeWindowClone(win, maxW, maxH, maxScale = Infinity) {
+    /** Fit a clone or still to the available size, optionally trimming outside the frame. */
+    _makeWindowClone(win, maxW, maxH, maxScale = Infinity, trimFrame = false) {
         // Live clone preferred (works for minimized windows too, like alt-tab);
         // the cached still is only a fallback for a gone/unusable actor.
         const geom = this._windowGeometry(win) ?? this._snapshots.get(win);
         if (!geom) return null;
 
         const { aw, ah } = geom;
-        const scale = Math.min(maxW / aw, maxH / ah, maxScale);
+        const bounds = trimFrame ? this._frameBounds(win, aw, ah) : { x: 0, y: 0, width: aw, height: ah };
+        const scale = Math.min(maxW / bounds.width, maxH / bounds.height, maxScale);
 
         const inner = geom.content
             ? new St.Widget({ reactive: false, content: geom.content })
             : new Clutter.Clone({ source: geom.actor, reactive: false });
         inner.set_size(Math.round(aw * scale), Math.round(ah * scale));
-        return inner;
+        if (bounds.width === aw && bounds.height === ah) return inner;
+
+        const viewport = new St.Widget({ reactive: false, clip_to_allocation: true });
+        viewport.set_size(Math.round(bounds.width * scale), Math.round(bounds.height * scale));
+        inner.set_position(-Math.round(bounds.x * scale), -Math.round(bounds.y * scale));
+        viewport.add_child(inner);
+        return viewport;
+    }
+
+    _frameBounds(win, width, height) {
+        const frame = win.get_frame_rect();
+        const buffer = win.get_buffer_rect();
+        if (buffer.width > 0 && buffer.height > 0) {
+            const left = Math.max(0, frame.x - buffer.x);
+            const top = Math.max(0, frame.y - buffer.y);
+            const right = Math.min(buffer.width, frame.x + frame.width - buffer.x);
+            const bottom = Math.min(buffer.height, frame.y + frame.height - buffer.y);
+            if (right > left && bottom > top)
+                return {
+                    x: left * width / buffer.width,
+                    y: top * height / buffer.height,
+                    width: (right - left) * width / buffer.width,
+                    height: (bottom - top) * height / buffer.height,
+                };
+        }
+        return { x: 0, y: 0, width, height };
     }
 
     /** Size of `win`'s compositor actor — the whole thing, shadow included. */
@@ -1779,7 +2005,11 @@ class StageSidebar {
      *  (frame rect is only a fallback for a window with no actor yet). */
     _windowAspect(win) {
         const geom = this._windowGeometry(win) ?? this._snapshots.get(win);
-        if (geom) return this._clampAspect(geom.aw / geom.ah);
+        if (geom) {
+            const bounds = this._VERTICAL ? this._frameBounds(win, geom.aw, geom.ah)
+                : { width: geom.aw, height: geom.ah };
+            return this._clampAspect(bounds.width / bounds.height);
+        }
         const r = win.get_frame_rect();
         if (r && r.width > 0 && r.height > 0)
             return this._clampAspect(r.width / r.height);
@@ -1795,10 +2025,10 @@ class StageSidebar {
 
     /** Thumbnail size for a stack of `count` windows, derived from the sidebar
      *  width — a fixed THUMB_W doesn't fit once fan-out + card padding are added. */
-    _thumbSize(count, aspect = null) {
+    _thumbSize(count, aspect = null, scale = 1) {
         const sf = this._scaleFactor;
         const layers = Math.min(Math.max(count, 1), MAX_STACK);
-        const perspective = 1 + (this._PERSP_ANGLE / 45) * PERSP_HEADROOM;
+        const perspective = 1 + (this._FIT_STAGE_COLUMN ? 0 : this._PERSP_ANGLE / 45) * PERSP_HEADROOM;
         const ratio = aspect ?? this._monitorAspect();
 
         // Fan-out is a fraction of the thumbnail, not a fixed offset, so
@@ -1817,13 +2047,37 @@ class StageSidebar {
             return [Math.round(h * ratio), h];
         }
 
-        const budget = (this._PANEL_W - CARD_MARGIN * sf) / perspective - 2 * CARD_PAD_X * sf;
+        const budget = (this._PANEL_W - CARD_MARGIN * sf) / perspective -
+            2 * VERTICAL_CARD_PAD_X * sf;
         const k = STACK_H / THUMB_W;
-        const fitted = budget / (1 + (layers - 1) * k);
+        const fitted = Math.max(MIN_THUMB_W * sf, budget / (1 + (layers - 1) * k));
 
-        // No upper cap: a wider sidebar is a request for bigger cards.
-        const w = Math.round(Math.max(MIN_THUMB_W * sf, fitted));
+        // Fit each shape inside a common envelope. Portrait windows reach its
+        // height limit before its width limit, so they don't dominate the column.
+        const maxW = Math.max(MIN_THUMB_W * sf, fitted * scale);
+        const maxH = maxW * VERTICAL_THUMB_HEIGHT_RATIO;
+        const w = Math.round(Math.min(maxW, maxH * ratio));
         return [w, Math.round(w / ratio)];
+    }
+
+    _stackThumbSize(windows, fit = this._stageThumbnailFit) {
+        const front = windows[0];
+        if (!front) return this._thumbSize(0);
+
+        let scale = 1;
+        if (this._VERTICAL) {
+            const { width, height } = front.get_frame_rect();
+            const monitor = _getMon();
+            if (width > 0 && height > 0 && monitor.width > 0 && monitor.height > 0) {
+                // Relative window area determines the linear scale. Use 5% steps
+                // to avoid rebuilding a thumbnail on every pixel of a resize.
+                const relativeSize = Math.sqrt(width * height / (monitor.width * monitor.height));
+                const fraction = Math.min(1, Math.round(relativeSize * 20) / 20);
+                scale = MIN_VERTICAL_THUMB_SCALE + (1 - MIN_VERTICAL_THUMB_SCALE) * fraction;
+            }
+        }
+        const size = this._thumbSize(windows.length, this._windowAspect(front), scale);
+        return fit === 1 ? size : size.map(length => Math.max(1, Math.floor(length * fit)));
     }
 
     /** Per-layer stack offsets, kept proportional to the thumbnail size. */
@@ -1833,10 +2087,7 @@ class StageSidebar {
 
     _makeStackedThumb(windows) {
         const sf = this._scaleFactor;
-        // The card takes its shape from the window it fronts, falling back to the
-        // display's shape for an empty stage. Nothing here is a fixed aspect.
-        const aspect = windows.length > 0 ? this._windowAspect(windows[0]) : null;
-        const [tw, th] = this._thumbSize(windows.length, aspect);
+        const [tw, th] = this._stackThumbSize(windows);
         const [sh, sv] = this._stackStep(tw);
         const n = Math.min(windows.length, MAX_STACK);
         // An empty stage still renders one empty slot; `n - 1` would otherwise
@@ -1863,11 +2114,18 @@ class StageSidebar {
             layer.set_size(tw, th);
             layer.set_position(x, y);
 
-            const content = this._makeWindowClone(win, tw, th);
+            const content = this._makeWindowClone(win, tw, th, Infinity, this._VERTICAL);
             if (content) {
-                content.set_position(
-                    Math.round((tw - content.width) / 2),
-                    Math.round((th - content.height) / 2));
+                if (this._VERTICAL) {
+                    // The visible frame defines the backing, including for narrow
+                    // windows with a much larger client-side shadow buffer.
+                    layer.set_size(content.width, content.height);
+                    layer.set_position(x + (this._POS === 'right' ? tw - content.width : 0),
+                        y + Math.round((th - content.height) / 2));
+                } else {
+                    content.set_position(Math.round((tw - content.width) / 2),
+                        Math.round((th - content.height) / 2));
+                }
                 layer.add_child(content);
             } else {
                 this._addIconFallback(layer, win, tw, th);
@@ -1879,15 +2137,22 @@ class StageSidebar {
         const children = container.get_children();
         container._frontLayer = children.length > 0 ? children[children.length - 1] : null;
 
-        // Count badge — bottom-left of front layer
+        // Move the count clear of the application icons on side cards.
         if (windows.length > 1 && this._settings.get_boolean('show-group-count')) {
             const badge = new St.Label({
                 text: `${windows.length}`,
                 style_class: this._cls('stage-badge'),
                 reactive: false,
             });
-            badge.set_position(4 * sf, th - 20 * sf);
             container.add_child(badge);
+            if (this._VERTICAL) {
+                const [, width] = badge.get_preferred_width(-1);
+                const front = container._frontLayer;
+                badge.set_position((front?.x ?? 0) + Math.max(0, (front?.width ?? tw) - width - 4 * sf),
+                    (front?.y ?? 0) + 4 * sf);
+            } else {
+                badge.set_position(4 * sf, th - 20 * sf);
+            }
         }
 
         return container;
@@ -1898,8 +2163,9 @@ class StageSidebar {
         const app = tracker.get_window_app(win);
         if (app) {
             const sf = this._scaleFactor;
-            const iconPx = 48 * sf;
-            const icon = app.create_icon_texture(48);  // px arg is logical
+            const iconSize = Math.max(1, Math.floor(Math.min(48, tw / sf, th / sf)));
+            const iconPx = iconSize * sf;
+            const icon = app.create_icon_texture(iconSize);
             icon.set_position((tw - iconPx) / 2, (th - iconPx) / 2);
             layer.add_child(icon);
         }
@@ -1930,11 +2196,9 @@ class StageSidebar {
             }));
         }
 
-        card.set_pivot_point(0.5, 0.5);
         const idx = this._cards.length;
-        this._wireCardEvents(card, thumb, wins, idx);
+        this._wireCardEvents(card, thumb, idx);
         this._cardSig(card, 'button-release-event', () => {
-            this._destroyPreview();
             if (!isCurrent) ws.activate(global.get_current_time());
             if (this._settings.get_boolean('sidebar-auto-hide')) this._scheduleHide();
             this._scheduleRefresh();
@@ -1949,11 +2213,11 @@ class StageSidebar {
      *  cancelled a card's own in-flight leave-event ease, causing a visible jump. */
     _resetAllCardScales() {
         const base = this._BASE_SCALE;
-        const angle = this._PERSP_ANGLE * this._ROT_SIGN;
+        const angle = this._REST_ANGLE;
         for (const card of this._cards) {
             card.ease({
                 scale_x: base, scale_y: base,
-                opacity: CARD_REST_OPACITY,
+                opacity: this._REST_OPACITY,
                 ...this._rotProp(angle),
                 duration: 200,
                 mode: Clutter.AnimationMode.EASE_OUT_QUAD,
@@ -1965,14 +2229,15 @@ class StageSidebar {
      *  are affected (tight sigma). */
     _applyBellCurve(hoveredIdx) {
         const base = this._BASE_SCALE;
-        const angle = this._PERSP_ANGLE * this._ROT_SIGN;
+        const angle = this._REST_ANGLE;
+        const restOpacity = this._REST_OPACITY;
 
         for (let i = 0; i < this._cards.length; i++) {
             const dist = Math.abs(i - hoveredIdx);
             const factor = _bellCurve(dist, BELL_SIGMA);
             const s = base + (1.0 - base) * factor;
             const op = Math.round(
-                CARD_REST_OPACITY + (CARD_HOVER_OPACITY - CARD_REST_OPACITY) * factor);
+                restOpacity + (CARD_HOVER_OPACITY - restOpacity) * factor);
             // Perspective: hovered card goes flat, distant ones keep full angle.
             const rot = angle * (1.0 - factor);
 
@@ -1988,7 +2253,7 @@ class StageSidebar {
 
     // ── Card events ─────────────────────────────────────────────────────
 
-    _wireCardEvents(card, thumb, windows, cardIdx) {
+    _wireCardEvents(card, thumb, cardIdx) {
         // Cards are the only reactive actors in the sidebar, so the wheel has to
         // be handled here — not just on the (non-reactive) scroll view.
         this._cardSig(card, 'scroll-event', (_actor, event) => this._onScrollEvent(event));
@@ -2005,16 +2270,8 @@ class StageSidebar {
             const front = thumb._frontLayer;
             if (front)
                 front.set_style_class_name(this._cls('stage-thumb-layer-front-hover'));
-            card.set_style_class_name(this._cls('stage-card', 'stage-card-hover'));
+            card.set_style_class_name(this._cardStyle(true));
 
-            // Preview after short delay
-            this._killHoverTimer();
-            this._hoverTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 220, () => {
-                this._untrackTimer(this._hoverTimer); this._hoverTimer = null;
-                this._showPreview(card, windows);
-                return GLib.SOURCE_REMOVE;
-            });
-            this._timers.push(this._hoverTimer);
         });
 
         this._cardSig(card, 'leave-event', (_actor, event) => {
@@ -2025,156 +2282,16 @@ class StageSidebar {
             const front = thumb._frontLayer;
             if (front)
                 front.set_style_class_name(this._cls('stage-thumb-layer'));
-            card.set_style_class_name(this._cls('stage-card'));
+            card.set_style_class_name(this._cardStyle());
 
-            this._killHoverTimer();
-            this._destroyPreview();
 
             // Auto-hide is driven from the cards too, since they're the only
             // reactive actors now — both this and the panel's handler running is harmless.
             if (!this._insidePanel(this._crossingRelated(event))) {
                 this._hovered = false;
-                if (this._settings.get_boolean('sidebar-auto-hide'))
-                    this._scheduleHide();
+                if (this._shouldAutoHide()) this._scheduleHide();
             }
         });
-    }
-
-    // ── Preview ─────────────────────────────────────────────────────────
-
-    /** Larger preview of ALL windows in the group, tiled vertically. Falls back
-     *  to an icon grid when no compositor actors are available. */
-    _showPreview(card, windows) {
-        this._destroyPreview();
-
-        const mon = _getMon();
-        const topH = Main.panel ? Main.panel.height : 0;
-        const [cardX, cardY] = card.get_transformed_position();
-
-        // Collect windows that have compositor actors (cloneable)
-        const cloneable = windows.filter(w => !!w.get_compositor_private());
-
-        if (cloneable.length === 0) {
-            this._showIconPreview(windows, cardX, cardY);
-            return;
-        }
-
-        // Tile vertically; capped in logical units so the preview is the same
-        // physical size at any display density.
-        const sf = this._scaleFactor;
-        const maxPreviewW = Math.min(mon.width * 0.32, 500 * sf);
-        const padding = 8 * sf;
-        const gap = 6 * sf;
-        const shown = Math.min(cloneable.length, 4);
-        const maxWinH = (mon.height * 0.45 - padding * 2 - gap * (shown - 1)) / shown;
-        const clones = [];
-        let maxCloneW = 0;
-        let totalH = padding * 2;
-
-        for (const w of cloneable.slice(0, 4)) {
-            // Shares the thumbnail clone helper; capped at 1:1 so a small window
-            // is never magnified into blur.
-            const holder = this._makeWindowClone(w, maxPreviewW - padding * 2, maxWinH, 1.0);
-            if (!holder) continue;
-            clones.push(holder);
-            totalH += holder.height + gap;
-            maxCloneW = Math.max(maxCloneW, holder.width);
-        }
-
-        if (clones.length === 0) {
-            this._showIconPreview(windows, cardX, cardY);
-            return;
-        }
-
-        totalH -= gap; // remove trailing gap
-        const previewW = maxCloneW + padding * 2;
-        const previewH = totalH;
-
-        this._preview = new St.Widget({
-            style_class: this._cls('stage-preview'),
-            reactive: false,
-        });
-        this._preview.set_size(previewW, previewH);
-        this._preview.set_position(
-            ...this._previewPos(mon, topH, previewW, previewH, 8 * sf, cardX, cardY));
-
-        let yOff = padding;
-        for (const holder of clones) {
-            holder.set_position(padding + (maxCloneW - holder.width) / 2, yOff);
-            this._preview.add_child(holder);
-            yOff += holder.height + gap;
-        }
-
-        Main.layoutManager.addChrome(this._preview, { trackFullscreen: false });
-        this._preview.set_opacity(0);
-        this._preview.ease({ opacity: 255, duration: 150, mode: Clutter.AnimationMode.EASE_OUT_QUAD });
-    }
-
-    /** Fallback preview: app icons + names when clones aren't available. */
-    _showIconPreview(windows, cardX, cardY) {
-        const tracker = Shell.WindowTracker.get_default();
-        const mon = _getMon();
-        const topH = Main.panel ? Main.panel.height : 0;
-        const sf = this._scaleFactor;
-
-        const previewW = 220 * sf;
-        const previewH = 160 * sf;
-
-        this._preview = new St.Widget({
-            style_class: this._cls('stage-preview'),
-            reactive: false,
-        });
-        this._preview.set_size(previewW, previewH);
-        this._preview.set_position(
-            ...this._previewPos(mon, topH, previewW, previewH, 8, cardX, cardY));
-
-        const seenApps = new Map();
-        for (const w of windows) {
-            const app = tracker.get_window_app(w);
-            if (app && !seenApps.has(app.get_id())) seenApps.set(app.get_id(), app);
-        }
-
-        let yOff = 14 * sf;
-        const names = [...seenApps.values()].map(a => a.get_name()).join(', ');
-        const title = new St.Label({
-            text: names || _('Application'),
-            style_class: this._cls('stage-preview-title'),
-        });
-        title.set_position(14 * sf, yOff);
-        title.set_width(previewW - 28 * sf);
-        this._preview.add_child(title);
-        yOff += 28 * sf;
-
-        let xOff = 14 * sf;
-        const iconStep = 56 * sf;
-        const iconPx = 48 * sf;
-        for (const [, app] of seenApps) {
-            const icon = app.create_icon_texture(48);
-            icon.set_position(xOff, yOff);
-            this._preview.add_child(icon);
-            xOff += iconStep;
-            if (xOff + iconPx > previewW) { xOff = 14 * sf; yOff += iconStep; }
-        }
-
-        this._preview.add_child(new St.Label({
-            text: ngettext('%d window (minimized)', '%d windows (minimized)', windows.length)
-                .replace('%d', `${windows.length}`),
-            style_class: this._cls('stage-preview-meta'),
-            x: 14 * sf, y: previewH - 24 * sf,
-        }));
-
-        Main.layoutManager.addChrome(this._preview, { trackFullscreen: false });
-        this._preview.set_opacity(0);
-        this._preview.ease({ opacity: 255, duration: 150, mode: Clutter.AnimationMode.EASE_OUT_QUAD });
-    }
-
-    _destroyPreview() {
-        if (this._preview) {
-            _nullCloneSources(this._preview);
-            Main.layoutManager.removeChrome(this._preview);
-            this._preview.destroy();
-            this._preview = null;
-        }
     }
 
     // ── Util ──
@@ -2192,10 +2309,6 @@ class StageSidebar {
 
     _killHideTimer() {
         if (this._hideTimer) { GLib.source_remove(this._hideTimer); this._untrackTimer(this._hideTimer); this._hideTimer = null; }
-    }
-
-    _killHoverTimer() {
-        if (this._hoverTimer) { GLib.source_remove(this._hoverTimer); this._untrackTimer(this._hoverTimer); this._hoverTimer = null; }
     }
 
     _killSwapTimer() {
@@ -2238,7 +2351,7 @@ class StageSidebar {
       * minimize, unminimize, window map/destroy, and setting toggle.
       */
     _syncForceShow() {
-        if (this._fullscreen()) return;
+        if (this._desktopBlocked()) return;
 
         if (this._shouldForceShow()) {
             // Empty desktop — make sure sidebar is visible.

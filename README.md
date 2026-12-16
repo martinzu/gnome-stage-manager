@@ -2,6 +2,11 @@
 
 A macOS Stage Manager-like window management extension for GNOME Shell.
 
+
+### Martin's desktop build
+
+This branch packages the tested desktop layout for `client-init`, based on the upstream 2.0.4 release. In Stack / Groups mode the side column shows five recent stages, or six at a logical screen height of 1080 pixels or more. Cards use actual window proportions, a shared edge, app icons in the lower-left corner, and room below the last card. The sidebar gives way to overlapping windows and hides in Activities and Show Applications. Hovering highlights a card without opening a second preview. Existing GNOME preferences and the extension UUID carry over. The fork uses its own version range so the GNOME Extensions updater keeps this build in place.
+
 Group windows into stages: only one group is visible at a time, others appear as stacked thumbnail cards in a sidebar at the screen edge. Click a card to swap stages. Supports per-app mode, workspace mode, bell-curve hover animations, and 3D perspective.
 
 🎥 Demo: https://youtu.be/8fnFvYaxUMo
