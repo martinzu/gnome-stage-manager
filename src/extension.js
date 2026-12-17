@@ -38,6 +38,7 @@ const STACK_TOP_PADDING = 24;
 const STACK_BOTTOM_PADDING = 48;
 const CARD_PAD_Y = 8;
 const CARD_MARGIN = 8;    // breathing room between the card and the panel edges
+const HIDE_POINTER_POLL_MS = 40;
 const SCROLL_STEP = 55;   // wheel travel per notch
 const PERSP_HEADROOM = 0.18;   // extra width to budget for a rotated card's projection
 // Clamp window shape so an extreme window (sliver, ultrawide) can't produce an absurd card.
@@ -552,7 +553,6 @@ class StageSidebar {
         // Fires for events bubbling up from the reactive cards.
         this._sig(this._panel, 'enter-event', () => {
             this._hovered = true;
-            this._killHideTimer();
             return Clutter.EVENT_PROPAGATE;
         });
         this._sig(this._panel, 'leave-event', (_actor, event) => {
@@ -603,9 +603,16 @@ class StageSidebar {
         const [x, y] = global.get_pointer();
         const mon = _getMon();
         const top = Main.panel?.height ?? 0;
-        const [left, upper] = this._panelVisiblePos(mon, top);
-        const [width, height] = this._panelSize(mon, top);
-        return x >= left && x < left + width && y >= upper && y < upper + height;
+        const contains = (left, upper, width, height) =>
+            x >= left && x < left + width && y >= upper && y < upper + height;
+        // Keep the sidebar open while the pointer is still on the reveal edge,
+        // even when that part of the edge is beside an empty stretch of column.
+        if (contains(...this._edgeGeom(mon, top))) return true;
+
+        const containsActor = actor =>
+            contains(...actor.get_transformed_position(), ...actor.get_transformed_size());
+        return containsActor(this._scroll) &&
+            this._cards.some(card => card.mapped && containsActor(card));
     }
 
     _revealFromEdge() {
@@ -913,7 +920,7 @@ class StageSidebar {
         this._sig(this._settings, 'changed::stack-panel-position', () => this._rebuildLayout());
         this._sig(this._settings, 'changed::sidebar-auto-hide', () => {
             if (this._settings.get_boolean('sidebar-auto-hide')) {
-                if (!this._hovered && !this._shouldForceShow()) this._scheduleHide();
+                if (!this._shouldForceShow()) this._scheduleHide();
                 else if (this._shouldForceShow()) this._show();
             } else {
                 this._queueOverlapCheck();
@@ -1478,11 +1485,17 @@ class StageSidebar {
     }
 
     _scheduleHide() {
-        if (!this._visible || !this._shouldAutoHide() || this._shouldForceShow()) return;
-        this._killHideTimer();
-        this._hideTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._HIDE_DELAY_MS, () => {
+        if (this._hideTimer || !this._visible || !this._shouldAutoHide() || this._shouldForceShow()) return;
+        let lastInside = GLib.get_monotonic_time();
+        // Keep checking while revealed. Hover enter/leave signals may end on
+        // the transparent column, or disappear when the cards are rebuilt.
+        this._hideTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, HIDE_POINTER_POLL_MS, () => {
             const hide = this._shouldAutoHide() && !this._shouldForceShow();
-            if (hide && this._pointerOverSidebar()) return GLib.SOURCE_CONTINUE;
+            if (hide) {
+                const now = GLib.get_monotonic_time();
+                if (this._appDrag || this._pointerOverSidebar()) lastInside = now;
+                if (now - lastInside < 1000 * this._HIDE_DELAY_MS) return GLib.SOURCE_CONTINUE;
+            }
             this._untrackTimer(this._hideTimer); this._hideTimer = null;
             if (hide) this._hide();
             return GLib.SOURCE_REMOVE;
@@ -2261,7 +2274,6 @@ class StageSidebar {
 
         this._cardSig(card, 'enter-event', () => {
             this._hovered = true;
-            this._killHideTimer();
             this._hoveredIdx = cardIdx;
 
             this._applyBellCurve(cardIdx);
