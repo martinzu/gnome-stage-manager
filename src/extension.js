@@ -30,6 +30,7 @@ const STACK_V = 4;    // vertical offset at THUMB_W; scaled proportionally
 const MIN_THUMB_W = 48;
 const MIN_VERTICAL_THUMB_SCALE = 0.68;
 const VERTICAL_THUMB_HEIGHT_RATIO = 0.72;
+const VERTICAL_STAGE_PREVIEW_SCALE = 0.9;
 // Must match the padding of .stage-card-vertical and .stage-card in stylesheet.css.
 const VERTICAL_CARD_PAD_X = 9;
 const VERTICAL_CARD_PAD_Y = 6;
@@ -1538,7 +1539,7 @@ class StageSidebar {
         this._stageThumbnailFit = 1;
         if (this._FIT_STAGE_COLUMN) {
             groups = groups.slice(0, this._RECENT_STAGE_LIMIT);
-            this._stageThumbnailFit = this._fitVerticalStages(groups);
+            this._stageThumbnailFit = this._fitVerticalStages(groups) * VERTICAL_STAGE_PREVIEW_SCALE;
         }
 
         // Nothing to redraw? Then don't — every rebuild recreates a window clone
